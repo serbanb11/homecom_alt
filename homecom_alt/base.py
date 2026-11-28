@@ -15,6 +15,7 @@ from aiohttp import (
     ClientConnectorError,
     ClientResponseError,
     ClientSession,
+    ClientTimeout,
     ContentTypeError,
 )
 from tenacity import (
@@ -43,6 +44,7 @@ from .const import (
     BOSCHCOM_ENDPOINT_SYSTEM_INFO,
     BOSCHCOM_ENDPOINT_TIME,
     BOSCHCOM_ENDPOINT_TIME2,
+    BULK_TIMEOUT,
     DEFAULT_TIMEOUT,
     JSON,
     MAX_BULK_ENDPOINTS,
@@ -88,8 +90,11 @@ _SERVER_ERROR_DEMOTE_THRESHOLD = 3
 # Per-endpoint bulk statuses that mean the cloud could not reach the gateway.
 # During such an outage every endpoint of a bulk request answers like this, so
 # they are summarised in one warning per outage instead of one per endpoint.
+# 406 is what PointT answers for a resource the gateway did not deliver in time
+# (hass#180, hass#246): one WARNING per resource came to 40-55 lines an hour.
 _GATEWAY_ERROR_STATUSES: frozenset[int] = frozenset(
     {
+        HTTPStatus.NOT_ACCEPTABLE.value,
         HTTPStatus.BAD_GATEWAY.value,
         HTTPStatus.SERVICE_UNAVAILABLE.value,
         HTTPStatus.GATEWAY_TIMEOUT.value,
@@ -99,6 +104,12 @@ _GATEWAY_ERROR_STATUSES: frozenset[int] = frozenset(
 
 class HomeComAlt:
     """Main class to perform HomeCom Easy requests."""
+
+    # Send at most one /bulk request per gateway at a time. A CT200 started
+    # answering concurrent bulks late (past the timeout) while sequential ones
+    # took about a second each (bosch-homecom-hass#246); the HomeCom app never
+    # runs them concurrently either. Opt-in per device class.
+    _serialize_bulk: bool = False
 
     def __init__(
         self, session: ClientSession, options: ConnectionOptions, auth_provider: bool
@@ -122,6 +133,8 @@ class HomeComAlt:
         # Devices whose current gateway-error outage has already been warned
         # about; cleared by the first bulk request that gets none.
         self._gateway_error_outages: set[str] = set()
+        # One lock per gateway, used when _serialize_bulk is set.
+        self._bulk_locks: dict[str, asyncio.Lock] = {}
 
     @property
     def refresh_token(self) -> str | None:
@@ -151,12 +164,15 @@ class HomeComAlt:
         return cls(session, options, auth_provider)
 
     async def async_request_bulk(
-        self, device_id: str, endpoints: list[str]
+        self, device_id: str, endpoints: list[str], *, partial: bool = False
     ) -> dict[str, Any] | None:
         """Retrieve data from the device with an endpoint bundling multiple requests.
 
         Automatically chunks into multiple calls if more than
-        MAX_BULK_ENDPOINTS are requested (API limit).
+        MAX_BULK_ENDPOINTS are requested (API limit); the chunks are sent one
+        after another. With ``partial``, a chunk that does not answer
+        (NotRespondingError) only loses its own endpoints: the others are
+        returned, and the error is raised only when no chunk answered.
         """
         await self.get_token()
 
@@ -165,17 +181,46 @@ class HomeComAlt:
 
         # Chunk into multiple bulk calls
         result: dict[str, Any] = {}
+        failure: NotRespondingError | None = None
+        answered = False
         for i in range(0, len(endpoints), MAX_BULK_ENDPOINTS):
             chunk = endpoints[i : i + MAX_BULK_ENDPOINTS]
-            chunk_result = await self._async_request_bulk_single(device_id, chunk)
+            try:
+                chunk_result = await self._async_request_bulk_single(device_id, chunk)
+            except NotRespondingError as error:
+                if not partial:
+                    raise
+                _LOGGER.warning(
+                    "Bulk request for %s of %s endpoints of device %s failed, "
+                    "continuing with the rest: %s",
+                    len(chunk),
+                    len(endpoints),
+                    device_id,
+                    error,
+                )
+                failure = error
+                continue
+            answered = True
             if chunk_result:
                 result.update(chunk_result)
+        if failure is not None and not answered:
+            raise failure
         return result or None
 
     async def _async_request_bulk_single(
         self, device_id: str, endpoints: list[str]
     ) -> dict[str, Any] | None:
         """Send a single bulk request for up to 30 endpoints."""
+        if not self._serialize_bulk:
+            return await self._async_send_bulk(device_id, endpoints)
+        lock = self._bulk_locks.setdefault(device_id, asyncio.Lock())
+        async with lock:
+            return await self._async_send_bulk(device_id, endpoints)
+
+    async def _async_send_bulk(
+        self, device_id: str, endpoints: list[str]
+    ) -> dict[str, Any] | None:
+        """Post one bulk request and parse its per-endpoint answers."""
         # The bulk endpoint expects resource paths WITHOUT the "/resource"
         # prefix; sending the full path returns serverStatus 403 with a null
         # gatewayResponse. Strip on send and map back to original keys when
@@ -313,11 +358,7 @@ class HomeComAlt:
                 raise_for_status=True,
                 data=data if req_type != JSON else None,
                 json=data if req_type == JSON else None,
-                timeout=(
-                    TOKEN_TIMEOUT
-                    if url == OAUTH_DOMAIN + OAUTH_ENDPOINT
-                    else DEFAULT_TIMEOUT
-                ),
+                timeout=self._timeout_for(url),
                 headers=headers,
                 skip_auto_headers=["Accept"],
                 allow_redirects=True,
@@ -376,6 +417,15 @@ class HomeComAlt:
             raise ApiError(f"Invalid response from {url}: {resp.status}")
 
         return resp
+
+    @staticmethod
+    def _timeout_for(url: str) -> ClientTimeout:
+        """Return the client timeout for a request to ``url``."""
+        if url == OAUTH_DOMAIN + OAUTH_ENDPOINT:
+            return TOKEN_TIMEOUT
+        if url == BOSCHCOM_DOMAIN + BOSCHCOM_ENDPOINT_BULK:
+            return BULK_TIMEOUT
+        return DEFAULT_TIMEOUT
 
     async def _async_get_optional(self, url: str) -> Any:
         """GET a resource the device may not serve, as {} when it refuses.

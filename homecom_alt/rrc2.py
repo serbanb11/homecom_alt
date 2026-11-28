@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from typing import TYPE_CHECKING, Any
 
@@ -85,6 +84,60 @@ _LOGGER = logging.getLogger(__name__)
 _NOT_FOUND_CACHE_TTL: float = 86400.0  # 24 hours
 
 
+# Sub-resources read per ref: (key in the ref dict, path suffix).
+_ZONE_FIELDS: tuple[tuple[str, str], ...] = (
+    ("temperatureActual", BOSCHCOM_ENDPOINT_ZONE_TEMP_ACTUAL),
+    ("temperatureHeatingSetpoint", BOSCHCOM_ENDPOINT_ZONE_SETPOINT_TEMP_HEATING),
+    ("manualTemperatureHeating", BOSCHCOM_ENDPOINT_ZONE_MANUAL_TEMP_HEATING),
+    (
+        "clockOverrideTemperatureHeating",
+        BOSCHCOM_ENDPOINT_ZONE_CLOCK_OVERRIDE_TEMP_HEATING,
+    ),
+    ("userMode", BOSCHCOM_ENDPOINT_ZONE_USER_MODE),
+    ("name", BOSCHCOM_ENDPOINT_ZONE_NAME),
+    ("icon", BOSCHCOM_ENDPOINT_ZONE_ICON),
+)
+_HC_FIELDS: tuple[tuple[str, str], ...] = (
+    ("supplyTemperatureSetpoint", BOSCHCOM_ENDPOINT_HC_SUPPLY_TEMP_SETPOINT),
+    ("operatingSeason", BOSCHCOM_ENDPOINT_HC_OPERATING_SEASON),
+    ("type", BOSCHCOM_ENDPOINT_HC_TYPE),
+    ("typeRoomControl", BOSCHCOM_ENDPOINT_HC_TYPE_ROOM_CONTROL),
+    ("maxSupply", BOSCHCOM_ENDPOINT_HC_MAX_SUPPLY),
+    ("minSupply", BOSCHCOM_ENDPOINT_HC_MIN_SUPPLY),
+    ("heatCurveMax", BOSCHCOM_ENDPOINT_HC_HEAT_CURVE_MAX),
+    ("heatCurveMin", BOSCHCOM_ENDPOINT_HC_HEAT_CURVE_MIN),
+    ("nightSwitchMode", BOSCHCOM_ENDPOINT_HC_NIGHT_SWITCH_MODE),
+    ("nightThreshold", BOSCHCOM_ENDPOINT_HC_NIGHT_THRESHOLD),
+    ("roomInfluence", BOSCHCOM_ENDPOINT_HC_ROOM_INFLUENCE),
+    ("control", BOSCHCOM_ENDPOINT_HC_CONTROL),
+)
+_DHW_FIELDS: tuple[tuple[str, str], ...] = (
+    ("actualTemp", BOSCHCOM_ENDPOINT_DWH_ACTUAL_TEMP),
+    ("state", BOSCHCOM_ENDPOINT_DWH_STATE),
+    ("hotWaterSystem", BOSCHCOM_ENDPOINT_DWH_HOT_WATER_SYSTEM),
+    ("operationMode", BOSCHCOM_ENDPOINT_DWH_OPERATION_MODE),
+    ("extraDhw", BOSCHCOM_ENDPOINT_DWH_EXTRA_DHW),
+    ("extraDhwDuration", BOSCHCOM_ENDPOINT_DWH_EXTRA_DHW_DURATION),
+    ("temperatureLevelHigh", BOSCHCOM_ENDPOINT_DWH_TEMP_LEVEL_HIGH),
+    ("thermalDisinfectState", BOSCHCOM_ENDPOINT_DWH_THERMAL_DISINFECT_STATE),
+    ("thermalDisinfectTime", BOSCHCOM_ENDPOINT_DWH_THERMAL_DISINFECT_TIME),
+    ("thermalDisinfectWeekDay", BOSCHCOM_ENDPOINT_DWH_THERMAL_DISINFECT_WEEKDAY),
+    (
+        "thermalDisinfectLastResult",
+        BOSCHCOM_ENDPOINT_DWH_THERMAL_DISINFECT_LAST_RESULT,
+    ),
+)
+_DEVICE_FIELDS: tuple[tuple[str, str], ...] = (
+    ("type", BOSCHCOM_ENDPOINT_DEVICE_TYPE),
+    ("childLockEnabled", BOSCHCOM_ENDPOINT_CHILD_LOCK),
+    ("roomtemperature", BOSCHCOM_ENDPOINT_DEVICE_ROOM_TEMP),
+    ("actualHumidity", BOSCHCOM_ENDPOINT_DEVICE_HUMIDITY),
+    ("signal", BOSCHCOM_ENDPOINT_DEVICE_SIGNAL),
+    ("battery", BOSCHCOM_ENDPOINT_DEVICE_BATTERY),
+    ("currentRoomSetpoint", BOSCHCOM_ENDPOINT_DEVICE_CURRENT_ROOM_SETPOINT),
+)
+
+
 class HomeComRrc2(HomeComK40):
     """HomeCom client for rrc2 (Remeha Remote Control) gateways.
 
@@ -93,7 +146,11 @@ class HomeComRrc2(HomeComK40):
     Inherits K40 GET/SET methods that work on RRC2 (zone setpoint, HC curve,
     away mode, child lock, heat sources) and adds DHW thermal-disinfect /
     extra-DHW / hot-water-system and the RRC2-only gateway endpoints.
+
+    Bulk requests to the gateway are sent one at a time (hass#246).
     """
+
+    _serialize_bulk = True
 
     def __init__(
         self,
@@ -418,7 +475,7 @@ class HomeComRrc2(HomeComK40):
         )
         return await self._to_data(response)
 
-    async def async_update(  # type: ignore[override]  # noqa: PLR0915
+    async def async_update(  # type: ignore[override]
         self, device_id: str
     ) -> BHCDeviceRrc2:
         """Fetch the rrc2-supported endpoint set and return a BHCDeviceRrc2."""
@@ -476,189 +533,39 @@ class HomeComRrc2(HomeComK40):
         gw_rssi = bulk_response.get(BOSCHCOM_ENDPOINT_RRC2_GATEWAY_WIFI_RSSI)
         system_location = bulk_response.get(BOSCHCOM_ENDPOINT_RRC2_SYSTEM_LOCATION)
 
-        # --- Per-zone bulk ---
-        zones = zones or {}
-        zone_refs = zones.get("references", [])
-        if zone_refs:
-
-            async def populate_zone(ref: dict[str, Any]) -> None:
-                zone_id = ref["id"].split("/")[-1]
-                prefix = BOSCHCOM_ENDPOINT_ZONES + "/" + zone_id
-                zone_endpoints = [
-                    prefix + BOSCHCOM_ENDPOINT_ZONE_TEMP_ACTUAL,
-                    prefix + BOSCHCOM_ENDPOINT_ZONE_SETPOINT_TEMP_HEATING,
-                    prefix + BOSCHCOM_ENDPOINT_ZONE_MANUAL_TEMP_HEATING,
-                    prefix + BOSCHCOM_ENDPOINT_ZONE_CLOCK_OVERRIDE_TEMP_HEATING,
-                    prefix + BOSCHCOM_ENDPOINT_ZONE_USER_MODE,
-                    prefix + BOSCHCOM_ENDPOINT_ZONE_NAME,
-                    prefix + BOSCHCOM_ENDPOINT_ZONE_ICON,
-                ]
-                zone_bulk = (
-                    await self.async_request_bulk(device_id, zone_endpoints) or {}
+        # --- Per-zone / HC / DHW / device resources: one packed request ---
+        # Every ref's sub-resources go into one endpoint list, which
+        # async_request_bulk sends in sequential chunks of MAX_BULK_ENDPOINTS,
+        # as the HomeCom app does. They used to be one bulk per zone, circuit
+        # and device, all in flight at once: ~25 concurrent POSTs on a 10-zone
+        # CT200, which it started answering past the timeout
+        # (bosch-homecom-hass#246). A chunk that does not answer only leaves
+        # its own fields empty.
+        zone_refs = (zones or {}).get("references", [])
+        hc_refs = (heating_circuits or {}).get("references", [])
+        dhw_refs = (dhw_circuits or {}).get("references", [])
+        device_refs = (devices or {}).get("references", [])
+        families = (
+            (zone_refs, BOSCHCOM_ENDPOINT_ZONES, _ZONE_FIELDS),
+            (hc_refs, BOSCHCOM_ENDPOINT_HEATING_CIRCUITS, _HC_FIELDS),
+            (dhw_refs, BOSCHCOM_ENDPOINT_DHW_CIRCUITS, _DHW_FIELDS),
+            (device_refs, BOSCHCOM_ENDPOINT_DEVICES, _DEVICE_FIELDS),
+        )
+        wanted: list[tuple[dict[str, Any], str, str]] = [
+            (ref, key, f"{root}/{ref['id'].split('/')[-1]}{suffix}")
+            for refs, root, fields in families
+            for ref in refs
+            for key, suffix in fields
+        ]
+        if wanted:
+            packed = (
+                await self.async_request_bulk(
+                    device_id, [path for _, _, path in wanted], partial=True
                 )
-                ref["temperatureActual"] = zone_bulk.get(
-                    prefix + BOSCHCOM_ENDPOINT_ZONE_TEMP_ACTUAL
-                )
-                ref["temperatureHeatingSetpoint"] = zone_bulk.get(
-                    prefix + BOSCHCOM_ENDPOINT_ZONE_SETPOINT_TEMP_HEATING
-                )
-                ref["manualTemperatureHeating"] = zone_bulk.get(
-                    prefix + BOSCHCOM_ENDPOINT_ZONE_MANUAL_TEMP_HEATING
-                )
-                ref["clockOverrideTemperatureHeating"] = zone_bulk.get(
-                    prefix + BOSCHCOM_ENDPOINT_ZONE_CLOCK_OVERRIDE_TEMP_HEATING
-                )
-                ref["userMode"] = zone_bulk.get(
-                    prefix + BOSCHCOM_ENDPOINT_ZONE_USER_MODE
-                )
-                ref["name"] = zone_bulk.get(prefix + BOSCHCOM_ENDPOINT_ZONE_NAME)
-                ref["icon"] = zone_bulk.get(prefix + BOSCHCOM_ENDPOINT_ZONE_ICON)
-
-            await asyncio.gather(*(populate_zone(ref) for ref in zone_refs))
-
-        # --- Per-HC bulk ---
-        heating_circuits = heating_circuits or {}
-        hc_refs = heating_circuits.get("references", [])
-        if hc_refs:
-
-            async def populate_hc(ref: dict[str, Any]) -> None:
-                hc_id = ref["id"].split("/")[-1]
-                prefix = BOSCHCOM_ENDPOINT_HEATING_CIRCUITS + "/" + hc_id
-                hc_endpoints = [
-                    prefix + BOSCHCOM_ENDPOINT_HC_SUPPLY_TEMP_SETPOINT,
-                    prefix + BOSCHCOM_ENDPOINT_HC_OPERATING_SEASON,
-                    prefix + BOSCHCOM_ENDPOINT_HC_TYPE,
-                    prefix + BOSCHCOM_ENDPOINT_HC_TYPE_ROOM_CONTROL,
-                    prefix + BOSCHCOM_ENDPOINT_HC_MAX_SUPPLY,
-                    prefix + BOSCHCOM_ENDPOINT_HC_MIN_SUPPLY,
-                    prefix + BOSCHCOM_ENDPOINT_HC_HEAT_CURVE_MAX,
-                    prefix + BOSCHCOM_ENDPOINT_HC_HEAT_CURVE_MIN,
-                    prefix + BOSCHCOM_ENDPOINT_HC_NIGHT_SWITCH_MODE,
-                    prefix + BOSCHCOM_ENDPOINT_HC_NIGHT_THRESHOLD,
-                    prefix + BOSCHCOM_ENDPOINT_HC_ROOM_INFLUENCE,
-                    prefix + BOSCHCOM_ENDPOINT_HC_CONTROL,
-                ]
-                hc_bulk = await self.async_request_bulk(device_id, hc_endpoints) or {}
-                ref["supplyTemperatureSetpoint"] = hc_bulk.get(
-                    prefix + BOSCHCOM_ENDPOINT_HC_SUPPLY_TEMP_SETPOINT
-                )
-                ref["operatingSeason"] = hc_bulk.get(
-                    prefix + BOSCHCOM_ENDPOINT_HC_OPERATING_SEASON
-                )
-                ref["type"] = hc_bulk.get(prefix + BOSCHCOM_ENDPOINT_HC_TYPE)
-                ref["typeRoomControl"] = hc_bulk.get(
-                    prefix + BOSCHCOM_ENDPOINT_HC_TYPE_ROOM_CONTROL
-                )
-                ref["maxSupply"] = hc_bulk.get(prefix + BOSCHCOM_ENDPOINT_HC_MAX_SUPPLY)
-                ref["minSupply"] = hc_bulk.get(prefix + BOSCHCOM_ENDPOINT_HC_MIN_SUPPLY)
-                ref["heatCurveMax"] = hc_bulk.get(
-                    prefix + BOSCHCOM_ENDPOINT_HC_HEAT_CURVE_MAX
-                )
-                ref["heatCurveMin"] = hc_bulk.get(
-                    prefix + BOSCHCOM_ENDPOINT_HC_HEAT_CURVE_MIN
-                )
-                ref["nightSwitchMode"] = hc_bulk.get(
-                    prefix + BOSCHCOM_ENDPOINT_HC_NIGHT_SWITCH_MODE
-                )
-                ref["nightThreshold"] = hc_bulk.get(
-                    prefix + BOSCHCOM_ENDPOINT_HC_NIGHT_THRESHOLD
-                )
-                ref["roomInfluence"] = hc_bulk.get(
-                    prefix + BOSCHCOM_ENDPOINT_HC_ROOM_INFLUENCE
-                )
-                ref["control"] = hc_bulk.get(prefix + BOSCHCOM_ENDPOINT_HC_CONTROL)
-
-            await asyncio.gather(*(populate_hc(ref) for ref in hc_refs))
-
-        # --- Per-DHW bulk ---
-        dhw_circuits = dhw_circuits or {}
-        dhw_refs = dhw_circuits.get("references", [])
-        if dhw_refs:
-
-            async def populate_dhw(ref: dict[str, Any]) -> None:
-                dhw_id = ref["id"].split("/")[-1]
-                prefix = BOSCHCOM_ENDPOINT_DHW_CIRCUITS + "/" + dhw_id
-                dhw_endpoints = [
-                    prefix + BOSCHCOM_ENDPOINT_DWH_ACTUAL_TEMP,
-                    prefix + BOSCHCOM_ENDPOINT_DWH_STATE,
-                    prefix + BOSCHCOM_ENDPOINT_DWH_HOT_WATER_SYSTEM,
-                    prefix + BOSCHCOM_ENDPOINT_DWH_OPERATION_MODE,
-                    prefix + BOSCHCOM_ENDPOINT_DWH_EXTRA_DHW,
-                    prefix + BOSCHCOM_ENDPOINT_DWH_EXTRA_DHW_DURATION,
-                    prefix + BOSCHCOM_ENDPOINT_DWH_TEMP_LEVEL_HIGH,
-                    prefix + BOSCHCOM_ENDPOINT_DWH_THERMAL_DISINFECT_STATE,
-                    prefix + BOSCHCOM_ENDPOINT_DWH_THERMAL_DISINFECT_TIME,
-                    prefix + BOSCHCOM_ENDPOINT_DWH_THERMAL_DISINFECT_WEEKDAY,
-                    prefix + BOSCHCOM_ENDPOINT_DWH_THERMAL_DISINFECT_LAST_RESULT,
-                ]
-                dhw_bulk = await self.async_request_bulk(device_id, dhw_endpoints) or {}
-                ref["actualTemp"] = dhw_bulk.get(
-                    prefix + BOSCHCOM_ENDPOINT_DWH_ACTUAL_TEMP
-                )
-                ref["state"] = dhw_bulk.get(prefix + BOSCHCOM_ENDPOINT_DWH_STATE)
-                ref["hotWaterSystem"] = dhw_bulk.get(
-                    prefix + BOSCHCOM_ENDPOINT_DWH_HOT_WATER_SYSTEM
-                )
-                ref["operationMode"] = dhw_bulk.get(
-                    prefix + BOSCHCOM_ENDPOINT_DWH_OPERATION_MODE
-                )
-                ref["extraDhw"] = dhw_bulk.get(prefix + BOSCHCOM_ENDPOINT_DWH_EXTRA_DHW)
-                ref["extraDhwDuration"] = dhw_bulk.get(
-                    prefix + BOSCHCOM_ENDPOINT_DWH_EXTRA_DHW_DURATION
-                )
-                ref["temperatureLevelHigh"] = dhw_bulk.get(
-                    prefix + BOSCHCOM_ENDPOINT_DWH_TEMP_LEVEL_HIGH
-                )
-                ref["thermalDisinfectState"] = dhw_bulk.get(
-                    prefix + BOSCHCOM_ENDPOINT_DWH_THERMAL_DISINFECT_STATE
-                )
-                ref["thermalDisinfectTime"] = dhw_bulk.get(
-                    prefix + BOSCHCOM_ENDPOINT_DWH_THERMAL_DISINFECT_TIME
-                )
-                ref["thermalDisinfectWeekDay"] = dhw_bulk.get(
-                    prefix + BOSCHCOM_ENDPOINT_DWH_THERMAL_DISINFECT_WEEKDAY
-                )
-                ref["thermalDisinfectLastResult"] = dhw_bulk.get(
-                    prefix + BOSCHCOM_ENDPOINT_DWH_THERMAL_DISINFECT_LAST_RESULT
-                )
-
-            await asyncio.gather(*(populate_dhw(ref) for ref in dhw_refs))
-
-        # --- Per-device bulk ---
-        devices = devices or {}
-        device_refs = devices.get("references", [])
-        if device_refs:
-
-            async def populate_device(ref: dict[str, Any]) -> None:
-                dev_id = ref["id"].split("/")[-1]
-                prefix = BOSCHCOM_ENDPOINT_DEVICES + "/" + dev_id
-                dev_endpoints = [
-                    prefix + BOSCHCOM_ENDPOINT_DEVICE_TYPE,
-                    prefix + BOSCHCOM_ENDPOINT_CHILD_LOCK,
-                    prefix + BOSCHCOM_ENDPOINT_DEVICE_ROOM_TEMP,
-                    prefix + BOSCHCOM_ENDPOINT_DEVICE_HUMIDITY,
-                    prefix + BOSCHCOM_ENDPOINT_DEVICE_SIGNAL,
-                    prefix + BOSCHCOM_ENDPOINT_DEVICE_BATTERY,
-                    prefix + BOSCHCOM_ENDPOINT_DEVICE_CURRENT_ROOM_SETPOINT,
-                ]
-                dev_bulk = await self.async_request_bulk(device_id, dev_endpoints) or {}
-                ref["type"] = dev_bulk.get(prefix + BOSCHCOM_ENDPOINT_DEVICE_TYPE)
-                ref["childLockEnabled"] = dev_bulk.get(
-                    prefix + BOSCHCOM_ENDPOINT_CHILD_LOCK
-                )
-                ref["roomtemperature"] = dev_bulk.get(
-                    prefix + BOSCHCOM_ENDPOINT_DEVICE_ROOM_TEMP
-                )
-                ref["actualHumidity"] = dev_bulk.get(
-                    prefix + BOSCHCOM_ENDPOINT_DEVICE_HUMIDITY
-                )
-                ref["signal"] = dev_bulk.get(prefix + BOSCHCOM_ENDPOINT_DEVICE_SIGNAL)
-                ref["battery"] = dev_bulk.get(prefix + BOSCHCOM_ENDPOINT_DEVICE_BATTERY)
-                ref["currentRoomSetpoint"] = dev_bulk.get(
-                    prefix + BOSCHCOM_ENDPOINT_DEVICE_CURRENT_ROOM_SETPOINT
-                )
-
-            await asyncio.gather(*(populate_device(ref) for ref in device_refs))
+                or {}
+            )
+            for ref, key, path in wanted:
+                ref[key] = packed.get(path)
 
         heat_sources = {
             "type": hs_type or {},
@@ -685,10 +592,9 @@ class HomeComRrc2(HomeComK40):
         # boiler serves it (bosch-homecom-hass#242); a gateway without it
         # refuses the read (404, or 412 on some CT200s, hass#245), which
         # becomes None instead of failing the update.
-        energy_history, hourly_energy_history = await asyncio.gather(
-            self.async_get_energy_history(device_id),
-            self.async_get_energy_history_hourly(device_id),
-        )
+        # One after the other, like the bulk requests (hass#246).
+        energy_history = await self.async_get_energy_history(device_id)
+        hourly_energy_history = await self.async_get_energy_history_hourly(device_id)
 
         return BHCDeviceRrc2(
             device=device_id,

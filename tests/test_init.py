@@ -32,8 +32,12 @@ from homecom_alt import (
     NotRespondingError,
 )
 from homecom_alt.const import (
+    BOSCHCOM_DOMAIN,
+    BOSCHCOM_ENDPOINT_BULK,
+    BULK_TIMEOUT,
     DEFAULT_TIMEOUT,
     JSON,
+    MAX_BULK_ENDPOINTS,
     OAUTH_DOMAIN,
     OAUTH_ENDPOINT,
     OAUTH_PARAMS,
@@ -4590,5 +4594,247 @@ async def test_async_get_firmware_or_default_falls_back_on_not_responding() -> N
     # A real value is passed through unchanged.
     bhc.async_get_firmware = AsyncMock(return_value={"value": "1.2.3"})
     assert await bhc.async_get_firmware_or_default("079420722") == {"value": "1.2.3"}
+
+    await session.close()
+
+
+# ===========================================================================
+# hass#246: a CT200 answering concurrent bulks past the timeout
+# ===========================================================================
+
+
+@pytest.mark.asyncio
+async def test_bulk_requests_wait_past_pointt_deadline() -> None:
+    """A /bulk POST waits past PointT's ~16 s per-resource deadline (hass#246).
+
+    PointT answers a resource the gateway missed with 406 at ~15.5-16 s; the
+    15 s timeout cut that partial answer off and failed the whole update.
+    """
+    session = ClientSession()
+    bhc = await HomeComAlt.create(session, _make_options(), auth_provider=True)
+
+    with patch.object(ClientSession, "request", new=AsyncMock()) as mock_request:
+        mock_request.return_value = MagicMock(status=HTTPStatus.OK.value)
+        await bhc._async_http_request(
+            "post", BOSCHCOM_DOMAIN + BOSCHCOM_ENDPOINT_BULK, [], JSON
+        )
+        assert mock_request.call_args.kwargs["timeout"] is BULK_TIMEOUT
+        await bhc._async_http_request("get", BOSCHCOM_DOMAIN + "/pointt-api/x")
+        assert mock_request.call_args.kwargs["timeout"] is DEFAULT_TIMEOUT
+
+    assert BULK_TIMEOUT.total is not None
+    assert BULK_TIMEOUT.total > 16
+
+    await session.close()
+
+
+def _rrc2_ref_ids(prefix, count):  # noqa: ANN001, ANN202
+    return {"references": [{"id": f"/{prefix}{i}"} for i in range(1, count + 1)]}
+
+
+def _rrc2_big_system_route(log, *, fail_chunk=None, delay=0.0):  # noqa: ANN001, ANN202
+    """Route a 10-zone, 12-device CT200; record every bulk POST.
+
+    Each bulk payload is the path itself, so the mapping back can be checked.
+    ``fail_chunk`` makes the n-th bulk POST (0 = static) time out.
+    """
+    roots = {
+        "/zones": _rrc2_ref_ids("zones/zn", 10),
+        "/heatingCircuits": _rrc2_ref_ids("heatingCircuits/hc", 1),
+        "/dhwCircuits": _rrc2_ref_ids("dhwCircuits/dhw", 1),
+        "/devices": _rrc2_ref_ids("devices/device", 12),
+    }
+    state = {"in_flight": 0, "max_in_flight": 0}
+
+    async def route(method, url, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202, ARG001
+        if "bulk" not in url:
+            return {}
+        paths = args[0][0]["resourcePaths"]
+        index = len(log)
+        log.append(paths)
+        state["in_flight"] += 1
+        state["max_in_flight"] = max(state["max_in_flight"], state["in_flight"])
+        try:
+            await asyncio.sleep(delay)
+            if index == fail_chunk:
+                raise NotRespondingError(f"{url} is not responding")
+            return _mock_json_response(
+                _build_bulk_response(
+                    paths, lambda path: roots.get(path, {"value": path})
+                )
+            )
+        finally:
+            state["in_flight"] -= 1
+
+    return route, state
+
+
+@pytest.mark.asyncio
+async def test_rrc2_packs_sub_resources_into_sequential_bulks() -> None:
+    """All zone/HC/DHW/device paths go into few bulks, one at a time (hass#246).
+
+    A 10-zone CT200 with 12 thermostats used to get ~25 bulk POSTs per poll,
+    most of them in flight at once.
+    """
+    session = ClientSession()
+    rrc2 = _make_rrc2(session)
+    log: list[list[str]] = []
+    route, state = _rrc2_big_system_route(log, delay=0.01)
+
+    with patch.object(rrc2, "_async_http_request", new=AsyncMock(side_effect=route)):
+        result = await rrc2.async_update(DEVICE_ID)
+
+    packed = sum(len(paths) for paths in log[1:])
+    assert packed == 10 * 7 + 12 + 11 + 12 * 7
+    assert len(log) == 1 + -(-packed // MAX_BULK_ENDPOINTS)
+    assert all(len(paths) <= MAX_BULK_ENDPOINTS for paths in log)
+    assert state["max_in_flight"] == 1
+
+    # Every ref still gets its own values.
+    assert result.zones[9]["temperatureActual"] == {
+        "value": "/zones/zn10/temperatureActual"
+    }
+    assert result.zones[0]["clockOverrideTemperatureHeating"] == {
+        "value": "/zones/zn1/clockOverride/temperatureHeating"
+    }
+    assert result.heating_circuits[0]["control"] == {
+        "value": "/heatingCircuits/hc1/control"
+    }
+    assert result.dhw_circuits[0]["thermalDisinfectLastResult"]["value"].startswith(
+        "/dhwCircuits/dhw1/"
+    )
+    assert result.devices[11]["childLockEnabled"]["value"].startswith(
+        "/devices/device12/"
+    )
+
+    await session.close()
+
+
+@pytest.mark.asyncio
+async def test_rrc2_slow_chunk_only_loses_its_own_values() -> None:
+    """One timed-out chunk leaves its fields empty; the update still succeeds."""
+    session = ClientSession()
+    rrc2 = _make_rrc2(session)
+    log: list[list[str]] = []
+    route, _ = _rrc2_big_system_route(log, fail_chunk=1)
+
+    with patch.object(rrc2, "_async_http_request", new=AsyncMock(side_effect=route)):
+        result = await rrc2.async_update(DEVICE_ID)
+
+    # The first packed chunk (zones 1-5) failed; the rest arrived.
+    assert result.zones[0]["temperatureActual"] is None
+    assert result.zones[9]["temperatureActual"] == {
+        "value": "/zones/zn10/temperatureActual"
+    }
+    assert result.devices[0]["type"] == {"value": "/devices/device1/type"}
+
+    await session.close()
+
+
+@pytest.mark.asyncio
+async def test_rrc2_static_bulk_timeout_still_fails_the_update() -> None:
+    """Without the static bulk there are no zones: that failure propagates."""
+    session = ClientSession()
+    rrc2 = _make_rrc2(session)
+    route, _ = _rrc2_big_system_route([], fail_chunk=0)
+
+    with (
+        patch.object(rrc2, "_async_http_request", new=AsyncMock(side_effect=route)),
+        pytest.raises(NotRespondingError),
+    ):
+        await rrc2.async_update(DEVICE_ID)
+
+    await session.close()
+
+
+@pytest.mark.asyncio
+async def test_partial_bulk_raises_when_no_chunk_answers() -> None:
+    """partial=True still raises when every chunk failed; the default raises at once."""
+    session = ClientSession()
+    bhc = await HomeComAlt.create(session, _make_options(), auth_provider=True)
+    endpoints = [f"/system/p{i}" for i in range(MAX_BULK_ENDPOINTS + 5)]
+    failing = AsyncMock(side_effect=NotRespondingError("not responding"))
+
+    with patch.object(bhc, "_async_request_bulk_single", new=failing):
+        with pytest.raises(NotRespondingError):
+            await bhc.async_request_bulk(DEVICE_ID, endpoints, partial=True)
+        assert failing.await_count == 2
+
+        failing.reset_mock()
+        with pytest.raises(NotRespondingError):
+            await bhc.async_request_bulk(DEVICE_ID, endpoints)
+        assert failing.await_count == 1
+
+    await session.close()
+
+
+@pytest.mark.asyncio
+async def test_rrc2_serializes_bulks_per_gateway() -> None:
+    """Concurrent bulk calls queue per gateway on RRC2, not on other clients."""
+    session = ClientSession()
+    rrc2 = _make_rrc2(session)
+    k40 = HomeComK40(session, _make_options(), DEVICE_ID, auth_provider=False)
+    in_flight: dict[str, int] = {"now": 0, "max": 0}
+
+    async def send(device_id, endpoints):  # noqa: ANN001, ANN202, ARG001
+        in_flight["now"] += 1
+        in_flight["max"] = max(in_flight["max"], in_flight["now"])
+        await asyncio.sleep(0.01)
+        in_flight["now"] -= 1
+        return {}
+
+    for client, expected in ((rrc2, 1), (k40, 3)):
+        in_flight.update(now=0, max=0)
+        with patch.object(client, "_async_send_bulk", new=AsyncMock(side_effect=send)):
+            await asyncio.gather(
+                *(
+                    client._async_request_bulk_single(DEVICE_ID, ["/x"])
+                    for _ in range(3)
+                )
+            )
+        assert in_flight["max"] == expected
+
+    # Another gateway on the same RRC2 client is not held up.
+    in_flight.update(now=0, max=0)
+    with patch.object(rrc2, "_async_send_bulk", new=AsyncMock(side_effect=send)):
+        await asyncio.gather(
+            rrc2._async_request_bulk_single(DEVICE_ID, ["/x"]),
+            rrc2._async_request_bulk_single("other-gateway", ["/x"]),
+        )
+    assert in_flight["max"] == 2
+
+    await session.close()
+
+
+@pytest.mark.asyncio
+async def test_bulk_406_is_summarised_as_a_gateway_error(caplog) -> None:  # noqa: ANN001
+    """A burst of per-resource 406s is one warning, not one per resource (hass#246)."""
+    session = ClientSession()
+    bhc = await HomeComAlt.create(session, _make_options(), auth_provider=True)
+    not_acceptable = (HTTPStatus.OK.value, HTTPStatus.NOT_ACCEPTABLE.value)
+    statuses = {
+        "/zones/zn9/temperatureActual": not_acceptable,
+        "/zones/zn8/temperatureHeatingSetpoint": not_acceptable,
+        "/devices/device8/type": not_acceptable,
+        "/zones/zn1/name": (HTTPStatus.OK.value, HTTPStatus.OK.value),
+    }
+
+    with (
+        caplog.at_level("DEBUG", logger="homecom_alt.base"),
+        patch.object(
+            bhc,
+            "_async_http_request",
+            new=AsyncMock(return_value=_bulk_statuses_response(DEVICE_ID, statuses)),
+        ),
+    ):
+        result = await bhc._async_request_bulk_single(DEVICE_ID, list(statuses))
+
+    assert result == {"/zones/zn1/name": {"value": 1}}
+    warnings = _warnings(caplog)
+    assert len(warnings) == 1
+    assert "3 of 4 endpoints" in warnings[0]
+    assert "406" in warnings[0]
+    # The status stays available to callers that explain a missing payload.
+    assert bhc._last_endpoint_status[DEVICE_ID, "/devices/device8/type"] == 406
 
     await session.close()

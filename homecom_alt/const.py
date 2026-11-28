@@ -390,6 +390,12 @@ ATTR_TIMERS_ON: Final[str] = "timersOn"
 ATTR_TIMERS_OFF: Final[str] = "timersOff"
 
 DEFAULT_TIMEOUT: Final[ClientTimeout] = ClientTimeout(total=15)
+# /bulk POSTs. PointT gives up on a resource the gateway has not answered after
+# about 15 s and still replies, with 406 for that resource, at ~15.5-16 s
+# (measured on a CT200, bosch-homecom-hass#246). A 15 s client timeout cut
+# that partial answer off and failed the whole update instead; waiting past
+# PointT's own deadline turns a slow resource into one missing value.
+BULK_TIMEOUT: Final[ClientTimeout] = ClientTimeout(total=30)
 # SingleKey ID token requests. A refresh token is single-use: once SingleKey
 # has received the request it is spent, even if its answer never arrives.
 # Giving up on a slow answer therefore loses the session, and the retry with
