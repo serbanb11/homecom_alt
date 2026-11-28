@@ -25,10 +25,12 @@ pip install homecom_alt
 | `generic` | `HomeComGeneric` | `BHCDeviceGeneric` |
 | `bacon_rac` | `HomeComBaconRac` | `BHCDeviceBacon` |
 | `bacon_ap` | `HomeComBaconAp` | `BHCDeviceBacon` |
+| `bacon_dh` | `HomeComBaconDh` | `BHCDeviceBacon` |
 
-### Matter-commissioned ACs and air purifiers (Bacon)
+### Matter-commissioned ACs, air purifiers and dehumidifiers (Bacon)
 
-Bosch Climate ACs and Air 4000i-class air purifiers commissioned **over Matter**
+Bosch Climate ACs, Air 4000i-class air purifiers and Dry 4000i/6000i/8000i
+dehumidifiers commissioned **over Matter**
 in the HomeCom Easy app (serials like `86DM-580-…`) are not pointt gateways, so
 they never appear in `HomeComAlt.async_get_devices()`. They are managed by
 Bosch's *bacon* backend and controlled through an AWS-IoT-style **device shadow
@@ -41,15 +43,20 @@ over MQTT 5 (WebSocket)**, which requires the extra `paho-mqtt` dependency
   `bacon_rac` at this point.
 - Open one shared `BaconMqttClient` per account (`async_connect(token, sub)`).
 - Tell the families apart with `await async_classify_bacon_device(client, serial)`
-  → `"bacon_rac"` or `"bacon_ap"`. It reads `topics/info.appliance.type` the way
-  the app does, falling back to the `$package` shadow and the state shadow.
+  → `"bacon_rac"`, `"bacon_ap"` or `"bacon_dh"`. It reads
+  `topics/info.appliance.type` the way the app does, falling back to the
+  `$package` shadow and the state shadow, and to `"bacon_rac"` when nothing is
+  conclusive (including families not supported yet, such as bacon water heaters).
 - Wrap each serial in `HomeComBaconRac` (`async_set_power` / `async_set_mode` /
   `async_set_temperature` / `async_set_fan` / `async_set_swing` /
   `async_set_feature`) or `HomeComBaconAp` (`async_set_power` / `async_set_mode`
   with `auto`/`manual`/`silent`, `async_set_fan_speed` — which also selects
   `manual`, as the app only offers a speed there —, `async_set_timer`,
-  `async_set_feature` for child lock / light / display, `async_reset_filter`).
-  Both expose `async_update()` plus the push-only `sensor` / `metadata` / `info`.
+  `async_set_feature` for child lock / light / display, `async_reset_filter`)
+  or `HomeComBaconDh` (`async_set_power` / `async_set_mode` with
+  `auto`/`laundry`/`night`, `async_set_humidity`, `async_set_laundry_timer(hours)`
+  — 0 keeps laundry drying running —, `async_set_feature` for the child lock).
+  All expose `async_update()` plus the push-only `sensor` / `metadata` / `info`.
 - `async_get_shadow(serial, "schedule" | "$package")` reads the other shadows.
 - The region defaults to `euc1` (eu-central-1); `use1` also exists.
 

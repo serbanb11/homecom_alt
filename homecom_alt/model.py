@@ -201,7 +201,7 @@ class BHCDeviceCommodule:
 
 @dataclass(frozen=True)
 class BHCDeviceBacon:
-    """Data class for a Matter/Bacon-commissioned device (AC or air purifier).
+    """Data class for a Matter/Bacon device (AC, air purifier or dehumidifier).
 
     ``reported``/``desired`` are the raw shadow state maps
     (``powerEnabled``, ``opMode``, ``fanSpeed``, ``tempSetpoint`` …).

@@ -6,9 +6,10 @@ HomeCom Easy app over Matter and are managed by Bosch's *bacon* backend. They do
 classes in this library never see them. Instead they are read and controlled via
 an AWS-IoT-style **device shadow** exposed over MQTT 5 (WebSocket).
 
-Two appliance families speak this protocol: Midea-based RAC air conditioners
-(:class:`HomeComBaconRac`) and Air 4000i-class air purifiers
-(:class:`HomeComBaconAp`). The claiming endpoint hands out bare serials, so which
+Three supported appliance families speak this protocol: Midea-based RAC air
+conditioners (:class:`HomeComBaconRac`), Air 4000i-class air purifiers
+(:class:`HomeComBaconAp`) and Dry 4000i/6000i/8000i dehumidifiers
+(:class:`HomeComBaconDh`). The claiming endpoint hands out bare serials, so which
 one a serial is can only be told after connecting — see
 :func:`async_classify_bacon_device`.
 
@@ -62,6 +63,7 @@ from aiohttp import ClientError, ClientTimeout
 from .const import (
     BACON_AP_TYPE,
     BACON_DEFAULT_REGION,
+    BACON_DH_TYPE,
     BACON_HOST_TEMPLATE,
     BACON_MQTT_PORT,
     BACON_RAC_TYPE,
@@ -98,19 +100,39 @@ SHADOW_STATE = "state"
 SHADOW_SCHEDULE = "schedule"
 SHADOW_PACKAGE = "$package"
 
-# ``topics/info.appliance.type`` prefixes the HomeCom Easy app (BaconDeviceModel)
-# recognises as an air purifier: air_4000i, air_4001i, air_4000i_v2, Air 6000i …
+# ``topics/info.appliance.type`` prefixes per family, from the HomeCom Easy app's
+# BaconDeviceModel name lists (6.0.0). Air purifiers: air_4000i, air_4001i_v2,
+# Air 6000i … Dehumidifiers: dry_4000i_v2, dry_6000i_v2, dry_8000i_v2, Dry 6000i.
+# ACs: ac_186i3, ae_700, cl_7000i, ui_midea_unknown, rac_midea_v2, climate_series.
+# Any other type (bacon water heaters dhw_*/hpwh_*, water softeners aq_*/we_*/ws_*)
+# is left to the package and state fallbacks.
 _AP_APPLIANCE_PREFIXES = ("air_", "air ")
+_DH_APPLIANCE_PREFIXES = ("dry_", "dry ")
+_RAC_APPLIANCE_PREFIXES = (
+    "ac_",
+    "ae_",
+    "cl_",
+    "ui_",
+    "rac_",
+    "climate_series",
+    "climate series",
+)
 # ``$package`` shadow keys name the firmware package: ``ap_blwp_v1`` on an
 # Air 4000i, ``rac_midea_v1``/``rac_midea_v2`` on the ACs.
 _AP_PACKAGE_PREFIX = "ap_"
 _RAC_PACKAGE_PREFIX = "rac_"
-# State-shadow fields only one of the two families has.
+# State-shadow fields only one family has. A dehumidifier also reports
+# displayEnabled, so its fields are checked before the purifier's.
+_DH_STATE_FIELDS = frozenset({"humiditySetpoint", "laundryModeTimestamp"})
 _RAC_STATE_FIELDS = frozenset({"tempSetpoint", "vSwingEnabled", "hSwingEnabled"})
 _AP_STATE_FIELDS = frozenset({"filterReset", "lightEnabled", "displayEnabled"})
 # The purifier's manual-mode-only speed field and its timers.
 AP_TIMER_FIELDS = frozenset({"onTimer", "offTimer"})
 AP_MODE_MANUAL = "manual"
+# Dehumidifier operating modes (HomeCom Easy 6.0.0 DehumidifierOperationMode).
+DH_MODES: tuple[str, ...] = ("auto", "laundry", "night")
+DH_FIELD_HUMIDITY_SETPOINT = "humiditySetpoint"
+DH_FIELD_LAUNDRY_TIMESTAMP = "laundryModeTimestamp"
 
 # Cap a single cached payload. ``schedules`` arrives gzip+base64 and a handful of
 # devices would otherwise dominate a diagnostics dump.
@@ -941,14 +963,15 @@ def classify_bacon_device(
     package: dict[str, Any] | None = None,
     reported: dict[str, Any] | None = None,
 ) -> str | None:
-    """Tell an air purifier from an AC using whatever has been seen so far.
+    """Tell an AC, an air purifier and a dehumidifier apart from what was seen.
 
     The claiming endpoint returns bare serials, so the family is decided the way
     the HomeCom Easy app does it — from ``topics/info.appliance.type`` matched by
-    prefix (``air_4000i``, ``air_4001i_v2`` …) — with two fallbacks for a device
-    whose retained info has not arrived: the ``$package`` shadow's package name
-    (``ap_blwp_v1`` vs ``rac_midea_v1``) and, last, fields only one family has in
-    its state shadow. Returns ``None`` when nothing given is conclusive.
+    prefix (``air_4000i``, ``dry_6000i_v2``, ``cl_7000i`` …) — with two fallbacks
+    for a device whose retained info has not arrived or names a type outside the
+    known families: the ``$package`` shadow's package name (``ap_blwp_v1`` vs
+    ``rac_midea_v1``) and, last, fields only one family has in its state shadow.
+    Returns ``None`` when nothing given is conclusive.
     """
     return (
         _classify_by_appliance(info)
@@ -962,9 +985,20 @@ def _classify_by_appliance(info: dict[str, Any] | None) -> str | None:
     appliance_type = appliance.get("type") if isinstance(appliance, dict) else None
     if not isinstance(appliance_type, str) or not appliance_type.strip():
         return None
-    if appliance_type.strip().lower().startswith(_AP_APPLIANCE_PREFIXES):
+    lowered = appliance_type.strip().lower()
+    if lowered.startswith(_AP_APPLIANCE_PREFIXES):
         return BACON_AP_TYPE
-    return BACON_RAC_TYPE
+    if lowered.startswith(_DH_APPLIANCE_PREFIXES):
+        return BACON_DH_TYPE
+    if lowered.startswith(_RAC_APPLIANCE_PREFIXES):
+        return BACON_RAC_TYPE
+    return None
+
+
+def _appliance_type(info: dict[str, Any] | None) -> str | None:
+    appliance = (info or {}).get("appliance")
+    appliance_type = appliance.get("type") if isinstance(appliance, dict) else None
+    return appliance_type if isinstance(appliance_type, str) else None
 
 
 def _classify_by_package(package: dict[str, Any] | None) -> str | None:
@@ -979,6 +1013,8 @@ def _classify_by_package(package: dict[str, Any] | None) -> str | None:
 
 def _classify_by_state(reported: dict[str, Any] | None) -> str | None:
     fields = set(reported or {})
+    if fields & _DH_STATE_FIELDS:
+        return BACON_DH_TYPE
     if fields & _RAC_STATE_FIELDS:
         return BACON_RAC_TYPE
     if fields & _AP_STATE_FIELDS:
@@ -993,18 +1029,23 @@ async def async_classify_bacon_device(
     info_timeout: float = 3.0,
     shadow_timeout: float = 5.0,
 ) -> str:
-    """Return the bacon device type of ``serial`` (``bacon_rac``/``bacon_ap``).
+    """Return the bacon device type of ``serial`` (rac, ap or dh).
 
     Reads, in order, the retained ``topics/info`` (waiting ``info_timeout`` for
     it to land after a fresh connect), the ``$package`` shadow and the ``state``
     shadow, stopping at the first that is conclusive. Falls back to
     ``bacon_rac`` — the only type that existed before purifiers were supported —
-    so a device that answers nothing is set up the way it always was.
+    so a device that answers nothing, or an appliance family this library does
+    not support yet, is set up the way it always was.
     """
     info = await client.async_wait_for_topic(serial, _TOPIC_INFO, timeout=info_timeout)
     device_type = classify_bacon_device(info=info)
     if device_type is not None:
         return device_type
+    appliance_type = _appliance_type(info)
+    if appliance_type:
+        # The type only, never the serial: it names the model, not the unit.
+        _LOGGER.debug("Unknown bacon appliance type %r", appliance_type)
 
     package: dict[str, Any] | None = client.get_package(serial)
     if package is None:
@@ -1029,9 +1070,10 @@ async def async_classify_bacon_device(
 class HomeComBaconDevice:
     """Per-device facade over a shared :class:`BaconMqttClient`.
 
-    Common to both bacon families: the shadow read, the push-only topics and the
-    ``powerEnabled``/``opMode``/``*Enabled`` writes. :class:`HomeComBaconRac` and
-    :class:`HomeComBaconAp` add the controls specific to each appliance.
+    Common to every bacon family: the shadow read, the push-only topics and the
+    ``powerEnabled``/``opMode``/``*Enabled`` writes. :class:`HomeComBaconRac`,
+    :class:`HomeComBaconAp` and :class:`HomeComBaconDh` add the controls specific
+    to each appliance.
     """
 
     device_type: str = BACON_RAC_TYPE
@@ -1160,3 +1202,63 @@ class HomeComBaconAp(HomeComBaconDevice):
         ``filterCapacity`` and clears the flag on its own is unverified.
         """
         await self._client.async_set_desired(self.device_id, {"filterReset": True})
+
+
+class HomeComBaconDh(HomeComBaconDevice):
+    """A Matter-commissioned dehumidifier (Dry 4000i/6000i/8000i).
+
+    State shadow (HomeCom Easy 6.0.0, BaconDehumidifierState): ``powerEnabled``,
+    ``opMode`` (``auto``/``laundry``/``night``), ``humiditySetpoint`` (%, bounds
+    in ``topics/meta``), ``childLockEnabled``, ``displayEnabled``,
+    ``laundryModeTimestamp`` (when laundry drying stops; 0 = until switched
+    off), ``onTimestamp``/``offTimestamp`` and ``customTitle``. Readings come on
+    ``topics/sensor``: ``relHumidity`` (%), ``roomTemperature`` (°C),
+    ``waterTankFull``, ``defrostingActive``, ``condensatePumpRunning`` and
+    ``idleState`` (the target humidity is reached). There is no fan speed.
+
+    The app writes one field per update, so these setters do too; power and
+    mode go through the inherited :meth:`async_set_power`/:meth:`async_set_mode`
+    and the child lock through :meth:`async_set_feature`.
+    """
+
+    device_type = BACON_DH_TYPE
+
+    def __init__(
+        self,
+        client: BaconMqttClient,
+        serial: str,
+        *,
+        now: Callable[[], float] = time.time,
+    ) -> None:
+        """Bind a single serial to the shared MQTT client."""
+        super().__init__(client, serial)
+        self._now = now
+
+    async def async_set_mode(self, mode: str) -> None:
+        """Set the operating mode (auto/laundry/night)."""
+        await super().async_set_mode(mode)
+
+    async def async_set_humidity(self, percent: int) -> None:
+        """Set the target humidity (%).
+
+        The device advertises the allowed range and step in ``topics/meta``;
+        checking a value against them is left to the caller, which has the
+        metadata.
+        """
+        await self._client.async_set_desired(
+            self.device_id, {DH_FIELD_HUMIDITY_SETPOINT: int(percent)}
+        )
+
+    async def async_set_laundry_timer(self, hours: int) -> None:
+        """Stop laundry drying after ``hours``, or 0 to keep it running.
+
+        The app writes the end time, now plus the chosen hours, as an epoch
+        timestamp, and 0 for "constant" laundry drying.
+        """
+        hours = int(hours)
+        if hours < 0:
+            raise ValueError("The laundry timer cannot be negative")
+        end = int(self._now()) + hours * 3600 if hours else 0
+        await self._client.async_set_desired(
+            self.device_id, {DH_FIELD_LAUNDRY_TIMESTAMP: end}
+        )

@@ -16,6 +16,7 @@ from homecom_alt.bacon import (
     BaconMqttClient,
     HomeComBaconAp,
     HomeComBaconDevice,
+    HomeComBaconDh,
     HomeComBaconRac,
     async_classify_bacon_device,
     async_get_bacon_devices,
@@ -26,7 +27,7 @@ from homecom_alt.bacon import (
     generate_client_id,
     parse_topic,
 )
-from homecom_alt.const import BACON_AP_TYPE, BACON_RAC_TYPE
+from homecom_alt.const import BACON_AP_TYPE, BACON_DH_TYPE, BACON_RAC_TYPE
 from homecom_alt.exceptions import (
     ApiError,
     AuthFailedError,
@@ -858,6 +859,18 @@ _AP_STATE = {
     "filterReset": False,
 }
 
+# A Dry 6000i state shadow, with the field names of HomeCom Easy 6.0.0.
+_DH_STATE = {
+    "powerEnabled": True,
+    "opMode": "auto",
+    "humiditySetpoint": 50,
+    "childLockEnabled": False,
+    "displayEnabled": True,
+    "laundryModeTimestamp": 0,
+    "onTimestamp": 0,
+    "offTimestamp": 0,
+}
+
 
 @pytest.mark.parametrize(
     ("kwargs", "expected"),
@@ -866,6 +879,22 @@ _AP_STATE = {
         ({"info": {"appliance": {"type": "Air 4001i"}}}, BACON_AP_TYPE),
         ({"info": {"appliance": {"type": "air_4000i_v2"}}}, BACON_AP_TYPE),
         ({"info": {"appliance": {"type": "rac_midea"}}}, BACON_RAC_TYPE),
+        # HomeCom Easy 6.0.0 dehumidifiers (bosch-homecom-hass#248).
+        ({"info": {"appliance": {"type": "dry_4000i_v2"}}}, BACON_DH_TYPE),
+        ({"info": {"appliance": {"type": "dry_6000i_v2"}}}, BACON_DH_TYPE),
+        ({"info": {"appliance": {"type": "dry_8000i_v2"}}}, BACON_DH_TYPE),
+        ({"info": {"appliance": {"type": "Dry 6000i"}}}, BACON_DH_TYPE),
+        # Every AC name in the app's BaconDeviceModel lists.
+        ({"info": {"appliance": {"type": "ac_186i3"}}}, BACON_RAC_TYPE),
+        ({"info": {"appliance": {"type": "ae_700"}}}, BACON_RAC_TYPE),
+        ({"info": {"appliance": {"type": "cl_7000i"}}}, BACON_RAC_TYPE),
+        ({"info": {"appliance": {"type": "ui_midea_unknown"}}}, BACON_RAC_TYPE),
+        ({"info": {"appliance": {"type": "rac_midea_v2"}}}, BACON_RAC_TYPE),
+        ({"info": {"appliance": {"type": "climate_series"}}}, BACON_RAC_TYPE),
+        ({"info": {"appliance": {"type": "Climate Series"}}}, BACON_RAC_TYPE),
+        # Families the library does not support are left to the fallbacks.
+        ({"info": {"appliance": {"type": "dhw_heatpump"}}}, None),
+        ({"info": {"appliance": {"type": "aq_4000i_v2"}}}, None),
         ({"info": {"appliance": {"type": ""}}}, None),
         ({"info": {"appliance": "junk"}}, None),
         ({"package": {"ap_blwp_v1": {"version": "1.0.1"}}}, BACON_AP_TYPE),
@@ -874,6 +903,10 @@ _AP_STATE = {
         ({"reported": _AP_STATE}, BACON_AP_TYPE),
         ({"reported": {"powerEnabled": True, "tempSetpoint": 23}}, BACON_RAC_TYPE),
         ({"reported": {"powerEnabled": True, "opMode": "cool"}}, None),
+        ({"reported": _DH_STATE}, BACON_DH_TYPE),
+        # A dehumidifier also reports the purifier's displayEnabled.
+        ({"reported": {"humiditySetpoint": 50, "displayEnabled": True}}, BACON_DH_TYPE),
+        ({"reported": {"laundryModeTimestamp": 0}}, BACON_DH_TYPE),
         ({}, None),
     ],
 )
@@ -975,6 +1008,56 @@ async def test_async_classify_falls_back_to_state_then_rac(
 
 
 @pytest.mark.asyncio
+async def test_async_classify_unknown_appliance_reads_the_shadows(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An appliance type outside the known families no longer means an AC.
+
+    It falls through to the $package and state shadows, and a device none of
+    them identifies still gets the bacon_rac default.
+    """
+    caplog.set_level(logging.DEBUG, logger="homecom_alt.bacon")
+    client = await _connected_client(monkeypatch)
+    _deliver(
+        client,
+        "users/sub-1/devices/86DM-1/topics/info",
+        {"appliance": {"type": "dhw_heatpump"}},
+    )
+    task = asyncio.ensure_future(
+        async_classify_bacon_device(
+            client, "86DM-1", info_timeout=0.01, shadow_timeout=0.05
+        )
+    )
+    await asyncio.sleep(0)
+    assert ("users/sub-1/devices/86DM-1/shadows/$package/get", "") in (
+        _FakeMqttClient.last.published
+    )
+    assert await task == BACON_RAC_TYPE
+    assert "'dhw_heatpump'" in caplog.text
+    assert "86DM-1" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_async_classify_dehumidifier_from_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without info or package, a dehumidifier's state shadow identifies it."""
+    client = await _connected_client(monkeypatch)
+    task = asyncio.ensure_future(
+        async_classify_bacon_device(
+            client, "86DM-1", info_timeout=0.01, shadow_timeout=0.05
+        )
+    )
+    await asyncio.sleep(0.1)  # $package read times out
+    _deliver(
+        client,
+        "users/sub-1/devices/86DM-1/shadows/state/get/accepted",
+        {"state": {"reported": _DH_STATE}},
+    )
+    assert await task == BACON_DH_TYPE
+
+
+@pytest.mark.asyncio
 async def test_async_wait_for_topic_returns_cached_immediately(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1064,3 +1147,43 @@ def test_rac_facade_unchanged() -> None:
     assert rac.device_type == BACON_RAC_TYPE
     assert isinstance(rac, HomeComBaconDevice)
     assert BHCDeviceBaconRac is BHCDeviceBacon
+
+
+@pytest.mark.asyncio
+async def test_dh_writes_one_field_each() -> None:
+    """Each dehumidifier control publishes the single field the app writes."""
+    client = AsyncMock()
+    dh = HomeComBaconDh(client, "86DM-1")
+    assert dh.device_type == BACON_DH_TYPE
+
+    await dh.async_set_humidity(55)
+    client.async_set_desired.assert_awaited_with("86DM-1", {"humiditySetpoint": 55})
+
+    await dh.async_set_mode("laundry")
+    client.async_set_desired.assert_awaited_with("86DM-1", {"opMode": "laundry"})
+
+    await dh.async_set_power(on=False)
+    client.async_set_desired.assert_awaited_with("86DM-1", {"powerEnabled": False})
+
+    await dh.async_set_feature("childLockEnabled", enabled=True)
+    client.async_set_desired.assert_awaited_with("86DM-1", {"childLockEnabled": True})
+
+
+@pytest.mark.asyncio
+async def test_dh_laundry_timer() -> None:
+    """The timer writes now + hours as an epoch end time; 0 means constant."""
+    client = AsyncMock()
+    dh = HomeComBaconDh(client, "86DM-1", now=lambda: 1_800_000_000.7)
+
+    await dh.async_set_laundry_timer(3)
+    client.async_set_desired.assert_awaited_with(
+        "86DM-1", {"laundryModeTimestamp": 1_800_000_000 + 3 * 3600}
+    )
+
+    await dh.async_set_laundry_timer(0)
+    client.async_set_desired.assert_awaited_with("86DM-1", {"laundryModeTimestamp": 0})
+
+    client.async_set_desired.reset_mock()
+    with pytest.raises(ValueError, match="negative"):
+        await dh.async_set_laundry_timer(-1)
+    client.async_set_desired.assert_not_awaited()

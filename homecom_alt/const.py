@@ -417,7 +417,14 @@ BACON_RAC_TYPE: Final[str] = "bacon_rac"
 # Discovery returns bare serials, so this type is only known after connecting
 # and reading ``topics/info`` (see ``bacon.classify_bacon_device``).
 BACON_AP_TYPE: Final[str] = "bacon_ap"
-BACON_DEVICE_TYPES: Final[tuple[str, ...]] = (BACON_RAC_TYPE, BACON_AP_TYPE)
+# Dehumidifiers (Dry 4000i/6000i/8000i), new in HomeCom Easy 6.0.0
+# (BaconDeviceModel.Dehumidifier). Told apart the same way (bosch-homecom-hass#248).
+BACON_DH_TYPE: Final[str] = "bacon_dh"
+BACON_DEVICE_TYPES: Final[tuple[str, ...]] = (
+    BACON_RAC_TYPE,
+    BACON_AP_TYPE,
+    BACON_DH_TYPE,
+)
 BACON_MQTT_PORT: Final[int] = 443
 BACON_WS_PATH: Final[str] = "/mqtt"
 BACON_USER_AGENT: Final[str] = "DashApp/4.0.0 (Android-Release)"
