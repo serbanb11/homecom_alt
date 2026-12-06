@@ -1428,7 +1428,7 @@ async def test_k40_async_update_with_dhw_and_hc() -> None:  # noqa: C901, PLR091
     session = ClientSession()
     k40 = _make_k40(session)
 
-    async def route(method, url, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202, ARG001, C901, PLR0911, PLR0915
+    async def route(method, url, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202, ARG001, C901, PLR0915
         if "bulk" in url:
             posted_data = args[0] if args else kwargs.get("data", [{}])
             resource_paths = posted_data[0].get("resourcePaths", [])
@@ -1438,6 +1438,27 @@ async def test_k40_async_update_with_dhw_and_hc() -> None:  # noqa: C901, PLR091
                     return {"references": [{"id": "/dhwCircuits/dhw1"}]}
                 if path.endswith("/heatingCircuits"):
                     return {"references": [{"id": "/heatingCircuits/hc1"}]}
+                # Per-DHW endpoints, read in two bulk requests
+                if "dhwCircuits" in path:
+                    dhw = {
+                        "operationMode": {"value": "auto"},
+                        "actualTemp": {"value": 45.0},
+                        "charge": {"value": "off"},
+                        "chargeRemainingTime": {"value": 10},
+                        "chargeDuration": {"value": 60},
+                        "singleChargeSetpoint": {"value": 55},
+                        "currentTemperatureLevel": {
+                            "value": "high",
+                            "allowedValues": ["off", "high", "low"],
+                        },
+                    }
+                    if "temperatureLevels/" in path:
+                        return {"value": 60 if path.endswith("/high") else 40}
+                    return dhw.get(path.rsplit("/", 1)[-1])
+                if path.endswith("additionalHeater/operationMode"):
+                    return {"value": "auto"}
+                if path.endswith("silentMode/enabled"):
+                    return {"value": "off"}
                 if "holidayMode" in path:
                     return {"value": "off"}
                 if "awayMode" in path:
@@ -1491,6 +1512,8 @@ async def test_k40_async_update_with_dhw_and_hc() -> None:  # noqa: C901, PLR091
                     return {"value": 20}
                 if "heatingCircuits" in path and "currentRoomSetpoint" in path:
                     return {"value": 21}
+                if "heatingCircuits" in path and "temporaryRoomSetpoint" in path:
+                    return {"value": 22.5}
                 if "heatingCircuits" in path and "cooling/roomTempSetpoint" in path:
                     return {"value": 25}
                 if "heatingCircuits" in path and "maxSupply" in path:
@@ -1514,29 +1537,9 @@ async def test_k40_async_update_with_dhw_and_hc() -> None:  # noqa: C901, PLR091
                 return None
 
             return _mock_json_response(_build_bulk_response(resource_paths, _resolve))
-        if "dhwCircuits" in url and "operationMode" in url:
-            return _mock_json_response({"value": "auto"})
-        if "dhwCircuits" in url and "actualTemp" in url:
-            return _mock_json_response({"value": 45.0})
-        if "dhwCircuits" in url and "chargeRemainingTime" in url:
-            return _mock_json_response({"value": 10})
-        if "dhwCircuits" in url and "singleChargeSetpoint" in url:
-            return _mock_json_response({"value": 55})
-        if "dhwCircuits" in url and "currentTemperatureLevel" in url:
-            return _mock_json_response(
-                {"value": "high", "allowedValues": ["off", "high", "low"]}
-            )
-        if "dhwCircuits" in url and "temperatureLevels" in url:
-            level = url.split("/")[-1]
-            return _mock_json_response({"value": 60 if level == "high" else 40})
-        if (
-            "dhwCircuits" in url
-            and "charge" in url
-            and "Duration" not in url
-            and "Setpoint" not in url
-            and "Remaining" not in url
-        ):
-            return _mock_json_response({"value": "off"})
+        if "dhwCircuits" in url:
+            msg = f"DHW values must come from the bulk, not GET {url}"
+            raise AssertionError(msg)
         if "energy/historyEntries" in url:
             return _mock_json_response({"value": 1})
         if "energy/historyHourly" in url:
@@ -1555,6 +1558,17 @@ async def test_k40_async_update_with_dhw_and_hc() -> None:  # noqa: C901, PLR091
     assert "high" in result.dhw_circuits[0]["tempLevel"]
     assert "low" in result.dhw_circuits[0]["tempLevel"]
     assert "off" not in result.dhw_circuits[0]["tempLevel"]
+    assert result.dhw_circuits[0]["tempLevel"]["high"] == {"value": 60}
+    assert result.dhw_circuits[0]["tempLevel"]["low"] == {"value": 40}
+    dhw = result.dhw_circuits[0]
+    assert dhw["operationMode"] == {"value": "auto"}
+    assert dhw["actualTemp"] == {"value": 45.0}
+    assert dhw["charge"] == {"value": "off"}
+    assert dhw["chargeRemainingTime"] == {"value": 10}
+    assert dhw["chargeDuration"] == {"value": 60}
+    assert dhw["singleChargeSetpoint"] == {"value": 55}
+    assert result.additional_heater == {"value": "auto"}
+    assert result.silent_mode == {"value": "off"}
     assert isinstance(result.heating_circuits, list)
     assert len(result.heating_circuits) == 1
     hc = result.heating_circuits[0]
@@ -1569,6 +1583,7 @@ async def test_k40_async_update_with_dhw_and_hc() -> None:  # noqa: C901, PLR091
     assert hc["control"] == {"value": "weather"}
     assert hc["nightThreshold"] == {"value": 21}
     assert hc["roomInfluence"] == {"value": 3}
+    assert hc["temporaryRoomSetpoint"] == {"value": 22.5}
     assert result.flame_indication == {"value": "ch"}
     assert result.indoor_humidity == {"value": 43.5}
     assert result.heat_sources["compressorStatus"] == {"value": "defrost"}
@@ -3942,6 +3957,11 @@ async def test_icom_async_update_returns_bhcdeviceicom() -> None:
     # must come AFTER per-circuit subpaths (e.g. ".../operationMode").
     icom_routes: list[tuple[str, dict[str, object]]] = [
         ("/heatSources/info", {"value": "ok"}),
+        ("/heatSources/additionalHeater/operationMode", {"value": "auto"}),
+        ("/system/silentMode/enabled", {"value": "off"}),
+        ("/suWiThreshold", {"value": 17}),
+        ("/heatCurveMin", {"value": 25}),
+        ("/heatCurveMax", {"value": 45}),
         ("/heatSources/returnTemperature", {"value": 43.1, "unitOfMeasure": "C"}),
         ("/heatSources/numberOfStarts", {"value": 12668}),
         ("hs1/type", {"value": "heatpump"}),
@@ -4026,6 +4046,11 @@ async def test_icom_async_update_returns_bhcdeviceicom() -> None:
     assert isinstance(result.heating_circuits, list)
     assert len(result.heating_circuits) == 1
     assert result.heating_circuits[0]["operationMode"] == {"value": "auto"}
+    assert result.heating_circuits[0]["suWiThreshold"] == {"value": 17}
+    assert result.heating_circuits[0]["heatCurveMin"] == {"value": 25}
+    assert result.heating_circuits[0]["heatCurveMax"] == {"value": 45}
+    assert result.additional_heater == {"value": "auto"}
+    assert result.silent_mode == {"value": "off"}
     assert result.dhw_circuits[0]["holidayActivated"] == {"value": "off"}
     # Solar circuits are populated like on a K40, not just listed.
     solar = result.solar_circuits[0]

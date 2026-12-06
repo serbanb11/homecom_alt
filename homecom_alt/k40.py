@@ -2482,6 +2482,9 @@ class HomeComK40(HomeComAlt):
             BOSCHCOM_ENDPOINT_POOL_SETPOINT_TEMP,
             BOSCHCOM_ENDPOINT_POOL_ENABLED,
             BOSCHCOM_ENDPOINT_POOL_ADDITIONAL_HEATER,
+            # Heat pumps only; a boiler answers 404 -> None, tolerated.
+            BOSCHCOM_ENDPOINT_HS_ADDITIONAL_HEATER,
+            BOSCHCOM_ENDPOINT_SILENT_MODE,
         ]
         bulk_response = await self.async_request_bulk(device_id, bulk_endpoints) or {}
 
@@ -2504,6 +2507,8 @@ class HomeComK40(HomeComAlt):
         flame_indication = bulk_response.get(BOSCHCOM_ENDPOINT_HS_FLAME)
         indoor_humidity = bulk_response.get(BOSCHCOM_ENDPOINT_INDOOR_HUMIDITY)
         devices = bulk_response.get(BOSCHCOM_ENDPOINT_DEVICES)
+        additional_heater = bulk_response.get(BOSCHCOM_ENDPOINT_HS_ADDITIONAL_HEATER)
+        silent_mode = bulk_response.get(BOSCHCOM_ENDPOINT_SILENT_MODE)
 
         heat_sources = {
             "pumpType": bulk_response.get(BOSCHCOM_ENDPOINT_HS_PUMP_TYPE) or {},
@@ -2593,44 +2598,46 @@ class HomeComK40(HomeComAlt):
         if dhw_refs:
 
             async def populate_dhw(ref: dict[str, Any]) -> None:
+                # Two bulk requests per circuit: the fixed resources, then the
+                # temperature levels its currentTemperatureLevel allows.
                 dhw_id = ref["id"].split("/")[-1]
-                (
-                    ref["operationMode"],
-                    ref["actualTemp"],
-                    ref["charge"],
-                    ref["chargeRemainingTime"],
-                    ref["currentTemperatureLevel"],
-                    ref["singleChargeSetpoint"],
-                ) = await asyncio.gather(
-                    limited_call(self.async_get_dhw_operation_mode(device_id, dhw_id)),
-                    limited_call(self.async_get_dhw_actual_temp(device_id, dhw_id)),
-                    limited_call(self.async_get_dhw_charge(device_id, dhw_id)),
-                    limited_call(
-                        self.async_get_dhw_charge_remaining_time(device_id, dhw_id)
+                prefix = BOSCHCOM_ENDPOINT_DHW_CIRCUITS + "/" + dhw_id
+                fields = {
+                    "operationMode": BOSCHCOM_ENDPOINT_DWH_OPERATION_MODE,
+                    "actualTemp": BOSCHCOM_ENDPOINT_DWH_ACTUAL_TEMP,
+                    "charge": BOSCHCOM_ENDPOINT_DWH_CHARGE,
+                    "chargeRemainingTime": BOSCHCOM_ENDPOINT_DWH_CHARGE_REMAINING_TIME,
+                    "chargeDuration": BOSCHCOM_ENDPOINT_DWH_CHARGE_DURATION,
+                    "currentTemperatureLevel": (
+                        BOSCHCOM_ENDPOINT_DWH_CURRENT_TEMP_LEVEL
                     ),
-                    limited_call(
-                        self.async_get_dhw_current_temp_level(device_id, dhw_id)
-                    ),
-                    limited_call(self.async_get_dhw_charge_setpoint(device_id, dhw_id)),
+                    "singleChargeSetpoint": BOSCHCOM_ENDPOINT_DWH_CHARGE_SETPOINT,
+                }
+                dhw_bulk = (
+                    await self.async_request_bulk(
+                        device_id, [prefix + path for path in fields.values()]
+                    )
+                    or {}
                 )
+                for key, path in fields.items():
+                    ref[key] = dhw_bulk.get(prefix + path)
 
                 ref["tempLevel"] = {}
                 ctl = ref.get("currentTemperatureLevel") or {}
-                temp_tasks = [
-                    limited_call(
-                        self.async_get_dhw_temp_level(device_id, dhw_id, value)
+                levels = [v for v in ctl.get("allowedValues", []) if v != "off"]
+                if levels:
+                    level_paths = {
+                        level: prefix + BOSCHCOM_ENDPOINT_DWH_TEMP_LEVEL + "/" + level
+                        for level in levels
+                    }
+                    level_bulk = (
+                        await self.async_request_bulk(
+                            device_id, list(level_paths.values())
+                        )
+                        or {}
                     )
-                    for value in ctl.get("allowedValues", [])
-                    if value != "off"
-                ]
-                if temp_tasks:
-                    temp_results = await asyncio.gather(*temp_tasks)
-                    for value, res in zip(
-                        [v for v in ctl.get("allowedValues", []) if v != "off"],
-                        temp_results,
-                        strict=True,
-                    ):
-                        ref["tempLevel"][value] = res
+                    for level, path in level_paths.items():
+                        ref["tempLevel"][level] = level_bulk.get(path)
 
             await asyncio.gather(*(populate_dhw(ref) for ref in dhw_refs))
         else:
@@ -2656,6 +2663,8 @@ class HomeComK40(HomeComAlt):
                     prefix + BOSCHCOM_ENDPOINT_HC_ACTUAL_SUPPLY_TEMP,
                     prefix + BOSCHCOM_ENDPOINT_HC_MANUAL_ROOM_SETPOINT,
                     prefix + BOSCHCOM_ENDPOINT_HC_CURRENT_ROOM_SETPOINT,
+                    # The override written in auto (hass#250); absent in manual.
+                    prefix + BOSCHCOM_ENDPOINT_HC_TEMPORARY_ROOM_SETPOINT,
                     prefix + BOSCHCOM_ENDPOINT_HC_COOLING_ROOM_TEMP_SETPOINT,
                     prefix + BOSCHCOM_ENDPOINT_HC_COOLING_OPERATION_MODE,
                     prefix + BOSCHCOM_ENDPOINT_HC_MAX_SUPPLY,
@@ -2693,6 +2702,9 @@ class HomeComK40(HomeComAlt):
                 )
                 ref["currentRoomSetpoint"] = hc_bulk.get(
                     prefix + BOSCHCOM_ENDPOINT_HC_CURRENT_ROOM_SETPOINT
+                )
+                ref["temporaryRoomSetpoint"] = hc_bulk.get(
+                    prefix + BOSCHCOM_ENDPOINT_HC_TEMPORARY_ROOM_SETPOINT
                 )
                 ref["coolingRoomTempSetpoint"] = hc_bulk.get(
                     prefix + BOSCHCOM_ENDPOINT_HC_COOLING_ROOM_TEMP_SETPOINT
@@ -2924,4 +2936,6 @@ class HomeComK40(HomeComAlt):
             devices=device_refs,
             pool=pool,
             solar_circuits=solar_refs,
+            additional_heater=additional_heater,
+            silent_mode=silent_mode,
         )

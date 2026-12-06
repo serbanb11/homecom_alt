@@ -64,6 +64,10 @@ class BHCDeviceK40:
     energy_gas_unit: dict | None = None
     pool: dict | None = None
     solar_circuits: list | None = None
+    # /heatSources/additionalHeater/operationMode and /system/silentMode/enabled
+    # payloads, None when the appliance has no such resource.
+    additional_heater: dict | None = None
+    silent_mode: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -143,6 +147,9 @@ class BHCDeviceIcom:
     system_bus: dict | None
     health_status: dict | None = None
     brand: dict | None = None
+    # Same resources as on BHCDeviceK40; None when the heat pump lacks them.
+    additional_heater: dict | None = None
+    silent_mode: dict | None = None
 
 
 @dataclass(frozen=True)

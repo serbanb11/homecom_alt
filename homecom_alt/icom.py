@@ -25,12 +25,15 @@ from .const import (
     BOSCHCOM_ENDPOINT_HC_CONTROL_TYPE,
     BOSCHCOM_ENDPOINT_HC_COOLING_ROOM_TEMP_SETPOINT,
     BOSCHCOM_ENDPOINT_HC_CURRENT_ROOM_SETPOINT,
+    BOSCHCOM_ENDPOINT_HC_HEAT_CURVE_MAX,
+    BOSCHCOM_ENDPOINT_HC_HEAT_CURVE_MIN,
     BOSCHCOM_ENDPOINT_HC_HOLIDAY_ACTIVATED,
     BOSCHCOM_ENDPOINT_HC_MANUAL_ROOM_SETPOINT,
     BOSCHCOM_ENDPOINT_HC_OPERATION_MODE,
     BOSCHCOM_ENDPOINT_HC_ROOM_TEMP,
     BOSCHCOM_ENDPOINT_HC_SUWI_MODE,
     BOSCHCOM_ENDPOINT_HC_SUWI_SWITCH_MODE,
+    BOSCHCOM_ENDPOINT_HC_SUWI_THRESHOLD,
     BOSCHCOM_ENDPOINT_HC_SWITCH_PROGRAM_A,
     BOSCHCOM_ENDPOINT_HC_SWITCH_PROGRAM_B,
     BOSCHCOM_ENDPOINT_HC_SWITCH_PROGRAM_MODE,
@@ -43,6 +46,7 @@ from .const import (
     BOSCHCOM_ENDPOINT_HM_FIX_TEMP,
     BOSCHCOM_ENDPOINT_HM_HC_MODE,
     BOSCHCOM_ENDPOINT_HM_START_STOP,
+    BOSCHCOM_ENDPOINT_HS_ADDITIONAL_HEATER,
     BOSCHCOM_ENDPOINT_HS_HEAT_DEMAND,
     BOSCHCOM_ENDPOINT_HS_INFO,
     BOSCHCOM_ENDPOINT_HS_MODULATION,
@@ -55,6 +59,7 @@ from .const import (
     BOSCHCOM_ENDPOINT_HS_WORKING_TIME,
     BOSCHCOM_ENDPOINT_NOTIFICATIONS,
     BOSCHCOM_ENDPOINT_OUTDOOR_TEMP,
+    BOSCHCOM_ENDPOINT_SILENT_MODE,
     BOSCHCOM_ENDPOINT_SOLAR_CIRCUITS,
     BOSCHCOM_ENDPOINT_SYSTEM_BRAND,
     BOSCHCOM_ENDPOINT_SYSTEM_BUS,
@@ -326,6 +331,9 @@ class HomeComIcom(HomeComK40):
             BOSCHCOM_ENDPOINT_HS_SYSTEM_PRESSURE,
             BOSCHCOM_ENDPOINT_HS_HEAT_DEMAND,
             BOSCHCOM_ENDPOINT_OUTDOOR_TEMP,
+            # 404 -> None on a heat pump without them, tolerated.
+            BOSCHCOM_ENDPOINT_HS_ADDITIONAL_HEATER,
+            BOSCHCOM_ENDPOINT_SILENT_MODE,
         ]
         bulk_response = await self.async_request_bulk(device_id, bulk_endpoints) or {}
 
@@ -340,6 +348,8 @@ class HomeComIcom(HomeComK40):
         health_status = bulk_response.get(BOSCHCOM_ENDPOINT_SYSTEM_HEALTH_STATUS)
         brand = bulk_response.get(BOSCHCOM_ENDPOINT_SYSTEM_BRAND)
         outdoor_temp = bulk_response.get(BOSCHCOM_ENDPOINT_OUTDOOR_TEMP)
+        additional_heater = bulk_response.get(BOSCHCOM_ENDPOINT_HS_ADDITIONAL_HEATER)
+        silent_mode = bulk_response.get(BOSCHCOM_ENDPOINT_SILENT_MODE)
 
         heat_sources = {
             "type": bulk_response.get(BOSCHCOM_ENDPOINT_HS_TYPE) or {},
@@ -394,6 +404,11 @@ class HomeComIcom(HomeComK40):
                     # Per-circuit flow temperature (hass#207); the bulk simply
                     # omits it on a circuit without a sensor.
                     prefix + BOSCHCOM_ENDPOINT_HC_ACTUAL_SUPPLY_TEMP,
+                    # Heat-curve tuning, in the same request instead of three
+                    # separate reads (icom gateways rate-limit, #110/#120).
+                    prefix + BOSCHCOM_ENDPOINT_HC_SUWI_THRESHOLD,
+                    prefix + BOSCHCOM_ENDPOINT_HC_HEAT_CURVE_MIN,
+                    prefix + BOSCHCOM_ENDPOINT_HC_HEAT_CURVE_MAX,
                 ]
                 hc_bulk = await self.async_request_bulk(device_id, hc_endpoints) or {}
                 ref["operationMode"] = hc_bulk.get(
@@ -449,6 +464,16 @@ class HomeComIcom(HomeComK40):
                 )
                 ref["switchProgramB"] = hc_bulk.get(
                     prefix + BOSCHCOM_ENDPOINT_HC_SWITCH_PROGRAM_B
+                )
+                # Same keys as the K40 client.
+                ref["suWiThreshold"] = hc_bulk.get(
+                    prefix + BOSCHCOM_ENDPOINT_HC_SUWI_THRESHOLD
+                )
+                ref["heatCurveMin"] = hc_bulk.get(
+                    prefix + BOSCHCOM_ENDPOINT_HC_HEAT_CURVE_MIN
+                )
+                ref["heatCurveMax"] = hc_bulk.get(
+                    prefix + BOSCHCOM_ENDPOINT_HC_HEAT_CURVE_MAX
                 )
 
             await asyncio.gather(*(populate_hc(ref) for ref in hc_refs))
@@ -590,4 +615,6 @@ class HomeComIcom(HomeComK40):
             system_bus=system_bus or {},
             health_status=health_status or {},
             brand=brand or {},
+            additional_heater=additional_heater,
+            silent_mode=silent_mode,
         )
